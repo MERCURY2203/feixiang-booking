@@ -2578,6 +2578,49 @@ test('P7 訂閱消息欄位格式符合微信限制（thing 20 字、amount 元�
   assert.strictEqual(sub.format('phrase5', { text: '候补成功了吗' }), '候补成功了')
 })
 
+test('P10 退款群消息寫明退了什麼：場地（合併連續時段）、商品張數、球局、退款失敗', async () => {
+  const a = await buy('oA', [court(3, 19), court(3, 20), court(5, 19), product('p1', 3)])
+  const its = itemsOf(a)
+  const c3 = its.filter(i => i.court === 3)
+  must(await call(admin, 'oO', { action: 'refund', orderId: a, parts: c3.map(i => ({ itemId: i._id, amount: i.price })) }))
+  let t = all('notices').filter(n => n.type === 'refund').pop().text
+  assert.strictEqual(t.split('\n')[0], `【管理端退款】${'¥' + ((c3[0].price * 2) / 100).toFixed(2)}`, t)
+  assert(t.split('\n').includes('11月11日 19:00–21:00 3号场'), t)
+  assert(!t.includes('5号场'), t)
+  const p = its.find(i => i.kind === 'product')
+  must(await call(booking, 'oA', { action: 'refund', orderId: a, itemId: p._id, qty: 2 }))
+  t = all('notices').filter(n => n.type === 'refund').pop().text
+  assert(t.split('\n').includes('畅打券 ×2'), t)
+  assert(t.startsWith('【客人自行退款】¥100.00'), t)
+  // 球局
+  seedGamePeople()
+  const id = await publishGame('oO')
+  const g = await joinGame('oB', id, 'F')
+  must(await call(admin, 'oO', { action: 'gameKick', id, itemId: gameItem(g.orderId)._id }))
+  t = all('notices').filter(n => n.type === 'refund').pop().text
+  assert(t.split('\n').includes('球局：周三晚 中级局（女）'), t)
+  assert(t.includes('（被移出球局）'), t)
+  // 退款被微信拒絕
+  wechat.rejectRefunds = true
+  const b = await buy('oB', [court(6, 19)])
+  await call(booking, 'oB', { action: 'refund', orderId: b, itemId: itemsOf(b)[0]._id })
+  t = all('notices').filter(n => n.type === 'refund').pop().text
+  assert(t.startsWith('【退款失败，请人工处理】'), t)
+  assert(t.split('\n').includes('11月11日 19:00–20:00 6号场'), t)
+})
+
+test('P10b 超時付款自動退款：群消息列出整張訂單內容', async () => {
+  const o = must(await checkout('oA', [court(3, 19), product('p1')]))
+  must(await call(booking, 'oA', { action: 'cancel', orderId: o.orderId }))
+  await payAndNotify(o.orderId) // 取消後付款窗口仍開著時付了款：系統自動全額退款
+  assert.strictEqual(doc('orders', o.orderId).status, 'timeout_refunded')
+  const t = all('notices').filter(n => n.type === 'refund').pop()
+  assert(t, '應有退款群消息')
+  assert(t.text.startsWith('【超时付款自动退款】'), t.text)
+  assert(t.text.split('\n').includes('11月11日 19:00–20:00 3号场'), t.text)
+  assert(t.text.split('\n').includes('畅打券 ×1'), t.text)
+})
+
 ;(async () => {
   let failed = 0
   for (const t of tests) {

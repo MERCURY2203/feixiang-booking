@@ -105,6 +105,23 @@ function orderLines(items) {
   return out
 }
 
+// 退款群消息裡「退的是什麼」（澄清 P10）：按退款記錄裡的卡片列出；商品寫退了幾張；
+// 超時付款自動退款是整張訂單，列出全部內容
+async function refundLines(db, r) {
+  try {
+    if (r.kind === 'timeout' || !(r.parts || []).length) return orderLines(await getItems(db, r.orderId)).join('\n')
+    const items = []
+    for (const p of r.parts) {
+      const it = await dget(db, 'order_items', p.itemId)
+      if (it) items.push(it.kind === 'product' ? { ...it, qty: p.qty } : it)
+    }
+    return orderLines(items).join('\n')
+  } catch (e) {
+    console.error('refundLines', e)
+    return ''
+  }
+}
+
 async function notify(db, type, text, orderId) {
   try {
     await db.collection('notices').add({ data: { type, text, orderId: orderId || '', at: Date.now() } })
@@ -569,7 +586,8 @@ async function confirmRefund(cloud, db, outRefundNo) {
   }
   // REFUNDCLOSE（退款關閉）／CHANGE（退款異常，例如客人銀行卡已註銷）
   await db.collection('refunds').doc(outRefundNo).update({ data: { wxState: 'ABNORMAL', wxRawState: state, wxCheckedAt: Date.now() } })
-  await notify(db, 'refund', `【退款异常，请人工处理】${u.formatFen(r.amount)}\n微信状态：${state}\n退款单号：${outRefundNo}\n订单号：${r.orderId}`, r.orderId)
+  const what = await refundLines(db, r)
+  await notify(db, 'refund', `【退款异常，请人工处理】${u.formatFen(r.amount)}\n${what ? `${what}\n` : ''}微信状态：${state}\n退款单号：${outRefundNo}\n订单号：${r.orderId}`, r.orderId)
   return r
 }
 
@@ -584,7 +602,8 @@ async function processRefund(cloud, db, outRefundNo) {
   } catch (e) {
     if (e.permanent) {
       await abortRefund(db, outRefundNo, e.message)
-      await notify(db, 'refund', `【退款失败，请人工处理】${u.formatFen(r.amount)}\n原因：${e.message}\n订单号：${order._id}`, order._id)
+      const what = await refundLines(db, r)
+      await notify(db, 'refund', `【退款失败，请人工处理】${u.formatFen(r.amount)}\n${what ? `${what}\n` : ''}原因：${e.message}\n订单号：${order._id}`, order._id)
       return { status: 'failed', refund: r, error: e.message }
     }
     // 結果不明：保留預留，由定時任務用同一單號重試。
@@ -608,11 +627,13 @@ async function processRefund(cloud, db, outRefundNo) {
   }
   if (f.changed) {
     try {
+      const what = await refundLines(db, r)
+      const body = what ? `\n${what}` : ''
       if (r.kind === 'timeout') {
-        await notify(db, 'refund', `【超时付款自动退款】${u.formatFen(r.amount)}\n订单号：${order._id}`, order._id)
+        await notify(db, 'refund', `【超时付款自动退款】${u.formatFen(r.amount)}${body}\n客人：${u.maskPhone(order.phone)}\n订单号：${order._id}`, order._id)
       } else {
         const who = r.by === 'customer' ? '客人自行退款' : r.by === 'system' ? '系统自动退款' : '管理端退款'
-        await notify(db, 'refund', `【${who}】${u.formatFen(r.amount)}${r.reason ? `（${r.reason}）` : ''}\n客人：${u.maskPhone(order.phone)}\n订单号：${order._id}`, order._id)
+        await notify(db, 'refund', `【${who}】${u.formatFen(r.amount)}${r.reason ? `（${r.reason}）` : ''}${body}\n客人：${u.maskPhone(order.phone)}\n订单号：${order._id}`, order._id)
       }
       // 客人的退款通知（允許了才發，每張訂單只發第一次，澄清 P7）
       const why = r.kind === 'timeout' ? '支付超时，款项已退回' : r.reason || (r.by === 'customer' ? '你申请的退款已原路退回' : '款项已原路退回')
