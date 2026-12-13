@@ -10,6 +10,7 @@ const pay = require('./lib/pay')
 const ord = require('./lib/orders')
 const games = require('./lib/games')
 const gops = require('./lib/gameops')
+const sub = require('./lib/subscribe')
 const { getCaller } = require('./lib/auth')
 
 const PENDING_MS = 5 * 60 * 1000 // 待支付 5 分鐘
@@ -301,6 +302,8 @@ async function checkout(user, rawItems, expectTotal) {
           const { _id, ...data } = it
           await t.collection('order_items').doc(_id).set({ data })
         }
+        // 開場提醒用：最早開始的時間（場地、固定日期活動；澄清 P6）
+        order.firstStartAt = sub.firstStartAt(itemDocs)
         const { _id, ...orderData } = order
         await t.collection('orders').doc(_id).set({ data: orderData })
       })
@@ -335,7 +338,8 @@ async function checkout(user, rawItems, expectTotal) {
     await ord.closePending(db, order._id, 'cancelled')
     return u.fail(/未配置/.test(e.message) ? e.message : '发起支付失败，请重试')
   }
-  return u.ok({ orderId: order._id, payment, mock: pay.MOCK, expiresAt: order.expiresAt, serverNow: Date.now() })
+  // 付款成功後要詢問的通知（澄清 P7）
+  return u.ok({ orderId: order._id, payment, mock: pay.MOCK, expiresAt: order.expiresAt, serverNow: Date.now(), subscribe: sub.kindsFor(order, itemDocs, Date.now()) })
 }
 
 // ---------- 球局（澄清 N 節） ----------
@@ -422,6 +426,7 @@ async function gameJoin(user, gameId, gender) {
     orderId: order._id, userId: user._id, kind: 'game', gameId: g0._id, name: g0.title, gender: user.gender,
     when: gameWhen(g0), startAt: g0.startAt, endAt: g0.endAt, price, qty: 1, refundedFee: 0, status: 'pending'
   }
+  order.firstStartAt = g0.startAt
   if (!(price > 0)) return u.fail('球局价格有误')
   let state = ''
   for (let attempt = 0; attempt < 5; attempt++) {
@@ -476,7 +481,7 @@ async function gameJoin(user, gameId, gender) {
     await ord.closePending(db, order._id, 'cancelled')
     return u.fail(/未配置/.test(e.message) ? e.message : '发起支付失败，请重试')
   }
-  return u.ok({ orderId: order._id, payment, mock: pay.MOCK, expiresAt: order.expiresAt, serverNow: Date.now(), waiting: state === 'pw' })
+  return u.ok({ orderId: order._id, payment, mock: pay.MOCK, expiresAt: order.expiresAt, serverNow: Date.now(), waiting: state === 'pw', subscribe: sub.kindsFor(order, [item], Date.now()) })
 }
 
 // ---------- 訂單展示 ----------
@@ -599,6 +604,8 @@ async function orderDetail(user, orderId) {
     order: orderView(order, items.some(it => it.refunding)),
     items: items.map(it => itemView(order, it, now, false, { games: gameMap })),
     hasCourt: order.hasCourt,
+    // 還能補開的通知（訂單詳情「开场提醒」按鈕，澄清 P8）
+    subscribe: ['active', 'completed'].includes(order.status) ? sub.kindsFor(order, items, now) : [],
     serverNow: now
   })
 }
@@ -674,6 +681,17 @@ exports.main = async event => {
         return u.ok({ ...orderView(o), serverNow: Date.now() })
       }
 
+      // 客人在詢問框裡允許了哪幾種通知（澄清 P7、P8）：只記這張訂單現在還能詢問的種類
+      case 'subscribe': {
+        const o = await loadOwnOrder(user, event.orderId)
+        if (!o) return u.fail('订单不存在')
+        const its = await ord.getItems(db, o._id)
+        const allowed = sub.kindsFor(o, its, Date.now()).map(x => x.kind)
+        const kinds = (Array.isArray(event.kinds) ? event.kinds : []).filter(k => allowed.includes(k))
+        if (kinds.length) await db.collection('orders').doc(o._id).update({ data: Object.fromEntries(kinds.map(k => [sub.SUB[k], true])) })
+        return u.ok({ kinds })
+      }
+
       case 'pendingDetail': {
         let o = await loadOwnOrder(user, event.orderId)
         if (!o) return u.fail('订单不存在')
@@ -689,7 +707,8 @@ exports.main = async event => {
       case 'repay': {
         const o = await loadOwnOrder(user, event.orderId)
         if (!o || o.status !== 'pending' || o.expiresAt <= Date.now()) return u.fail('订单已关闭', 'CLOSED')
-        return u.ok({ orderId: o._id, payment: o.payment, mock: pay.MOCK, expiresAt: o.expiresAt })
+        const its = await ord.getItems(db, o._id)
+        return u.ok({ orderId: o._id, payment: o.payment, mock: pay.MOCK, expiresAt: o.expiresAt, subscribe: sub.kindsFor(o, its, Date.now()) })
       }
 
       case 'mockPay': {

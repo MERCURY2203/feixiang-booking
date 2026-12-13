@@ -288,11 +288,13 @@ const db = makeDb(store)
 
 // ---------- 假微信支付 ----------
 const wechat = {
-  orders: {}, refunds: {}, refundCalls: [], loseNextRefundResponse: false, refundHook: null, refundStatus: {}, rejectRefunds: false,
+  orders: {}, refunds: {}, refundCalls: [], messages: [], failMessages: false, loseNextRefundResponse: false, refundHook: null, refundStatus: {}, rejectRefunds: false,
   reset() {
     this.orders = {}
     this.refunds = {}
     this.refundCalls = []
+    this.messages = [] // 發給客人的訂閱消息
+    this.failMessages = false // 模擬客人沒有可用的授權（微信拒絕發送）
     this.loseNextRefundResponse = false
     this.refundHook = null // 退款受理後、回覆前調用，可用來模擬回覆延遲或丟失
     this.rejectRefunds = false // 模擬商戶餘額不足：微信明確拒絕退款
@@ -383,7 +385,13 @@ const cloudMock = {
   getWXContext: () => ({ OPENID: ctx.openid, ENV: 'test-env' }),
   cloudPay,
   openapi: {
-    subscribeMessage: { send: async () => ({}) },
+    subscribeMessage: {
+      send: async p => {
+        if (wechat.failMessages) throw Object.assign(new Error('user refuse to accept the msg'), { errCode: 43101 })
+        wechat.messages.push(JSON.parse(JSON.stringify(p)))
+        return {}
+      }
+    },
     phonenumber: { getPhoneNumber: async () => ({ phoneInfo: { purePhoneNumber: '13800000000' } }) },
     wxacode: { getUnlimited: async () => ({ buffer: Buffer.from('') }) }
   },

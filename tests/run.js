@@ -2365,6 +2365,219 @@ test('O4c 結束後只把「已報名」標成已使用：候補（開局標記�
   checkInvariants()
 })
 
+// ---------------- 通知（2026-12-13，澄清 P 節） ----------------
+
+const TPL_ENV = {
+  TPL_START: 'T_START', TPL_START_FIELDS: 'thing1,time2,thing3,thing4',
+  TPL_REFUND: 'T_REFUND', TPL_REFUND_FIELDS: 'amount1,thing2,character_string3,time4',
+  TPL_GAME: 'T_GAME', TPL_GAME_FIELDS: 'thing1,thing2,time3,thing4'
+}
+async function withTpl(fn) {
+  Object.assign(process.env, TPL_ENV)
+  try {
+    return await fn()
+  } finally {
+    for (const k of Object.keys(TPL_ENV)) delete process.env[k]
+  }
+}
+const msgs = tmpl => wechat.messages.filter(m => m.templateId === tmpl)
+const kindsOf = r => (r.subscribe || []).map(x => x.kind)
+const SLOT19 = Date.UTC(2026, 10, 11, 11, 0, 0) // 11-11 19:00 北京時間
+
+test('P1 新訂單群消息：場地按日期和場號合併連續時段，一行一段；核銷也發群消息', async () => {
+  const id = await buy('oA', [court(3, 19), court(3, 20), court(5, 19), product('p1', 2)])
+  const text = all('notices').filter(n => n.type === 'order').pop().text
+  const lines = text.split('\n')
+  assert(lines.includes('11月11日 19:00–21:00 3号场'), text)
+  assert(lines.includes('11月11日 19:00–20:00 5号场'), text)
+  assert(lines.includes('畅打券 ×2'), text)
+  assert(lines.some(l => l.includes('138****1111')), text)
+  const it = itemsOf(id).find(i => i.kind === 'product')
+  must(await call(admin, 'oO', { action: 'verifyConfirm', itemId: it._id, qty: 1, reqId: 'req12345678' }))
+  must(await call(admin, 'oO', { action: 'verifyConfirm', itemId: it._id, qty: 1, reqId: 'req12345678' })) // 重試不重複發
+  const v = all('notices').filter(n => n.type === 'verify')
+  assert.strictEqual(v.length, 1)
+  assert.strictEqual(v[0].text, `【核销】畅打券 ×1\n券码：${it.code} · 核销人：老板\n客人：138****1111`)
+})
+
+test('P2 付款後詢問哪幾種通知：訂場 2 種、長期券只問退款、固定日期活動 2 種、不到 1 小時開場不問開場提醒、沒填模板不問', async () => {
+  const none = must(await checkout('oA', [court(3, 19)]))
+  assert.deepStrictEqual(kindsOf(none), [])
+  await call(booking, 'oA', { action: 'cancel', orderId: none.orderId })
+  await withTpl(async () => {
+    const c = must(await checkout('oA', [court(3, 19)]))
+    assert.deepStrictEqual(kindsOf(c), ['start', 'refund'])
+    assert.strictEqual(doc('orders', c.orderId).firstStartAt, SLOT19)
+    assert.deepStrictEqual(kindsOf(must(await call(booking, 'oA', { action: 'repay', orderId: c.orderId }))), ['start', 'refund'])
+    await payAndNotify(c.orderId)
+    const p = must(await checkout('oA', [product('p1')]))
+    assert.deepStrictEqual(kindsOf(p), ['refund'])
+    await payAndNotify(p.orderId)
+    const f = must(await checkout('oB', [product('p2')]))
+    assert.deepStrictEqual(kindsOf(f), ['start', 'refund'])
+    await payAndNotify(f.orderId)
+    clock.now = SLOT19 - 50 * MIN
+    const late = must(await checkout('oB', [court(4, 19)]))
+    assert.deepStrictEqual(kindsOf(late), ['refund'])
+  })
+})
+
+test('P3 開場提醒：開始前 1 小時發一條、只提醒最早一場；最早一場退了改提醒下一場；沒允許不發', async () => {
+  await withTpl(async () => {
+    const a = must(await checkout('oA', [court(3, 19), court(3, 21)]))
+    await payAndNotify(a.orderId)
+    const r = must(await call(booking, 'oA', { action: 'subscribe', orderId: a.orderId, kinds: ['start', 'refund', 'game', 'xx'] }))
+    assert.deepStrictEqual([...r.kinds], ['start', 'refund'], 'P3-1')
+    const b = must(await checkout('oB', [court(4, 19), court(4, 21)]))
+    await payAndNotify(b.orderId)
+    must(await call(booking, 'oB', { action: 'subscribe', orderId: b.orderId, kinds: ['start'] }))
+    const c = await buy('oA', [court(6, 19)]) // 沒允許
+    // B 退掉 19 點那場：提醒改到 21 點
+    clock.now = SLOT19 - 3 * 3600 * 1000
+    const b19 = itemsOf(b.orderId).find(i => i.hour === 19)
+    must(await call(booking, 'oB', { action: 'refund', orderId: b.orderId, itemId: b19._id }))
+    clock.now = SLOT19 - 61 * MIN
+    await runTimer()
+    assert.strictEqual(msgs('T_START').length, 0, 'P3-2')
+    clock.now = SLOT19 - 59 * MIN
+    await runTimer()
+    await runTimer()
+    let m = msgs('T_START')
+    assert.strictEqual(m.length, 1, 'P3-3')
+    assert.strictEqual(m[0].touser, 'oA', 'P3-4')
+    assert.strictEqual(m[0].page, `pages/order/detail/index?id=${a.orderId}`, 'P3-5')
+    assert.deepStrictEqual(m[0].data, { thing1: { value: '羽毛球场 3号场' }, time2: { value: '2026-11-11 19:00' }, thing3: { value: '飞翔球馆' }, thing4: { value: '请提前到场，祝你打球愉快' } }, 'P3-6')
+    clock.now = SLOT19 + 61 * MIN // 21 點前 59 分鐘
+    await runTimer()
+    m = msgs('T_START')
+    assert.strictEqual(m.length, 2, 'A 只提醒最早一場，B 改提醒 21 點')
+    assert.strictEqual(m[1].touser, 'oB', 'P3-7')
+    assert.strictEqual(m[1].data.time2.value, '2026-11-11 21:00', 'P3-8')
+    assert(!m.some(x => x.page.endsWith(c)))
+    // 付款時已不到 1 小時：允許了也不發
+    const late = must(await checkout('oB', [court(7, 21)]))
+    await payAndNotify(late.orderId)
+    must(await call(booking, 'oB', { action: 'subscribe', orderId: late.orderId, kinds: ['refund'] }))
+    assert.deepStrictEqual(kindsOf(must(await call(booking, 'oB', { action: 'orderDetail', orderId: late.orderId }))), [], 'P3-9')
+  })
+})
+
+test('P4 退款通知：每張訂單第一次退款成功時發一條（金額、原因、訂單號）；沒允許不發', async () => {
+  await withTpl(async () => {
+    const a = must(await checkout('oA', [court(3, 19), court(3, 20)]))
+    await payAndNotify(a.orderId)
+    must(await call(booking, 'oA', { action: 'subscribe', orderId: a.orderId, kinds: ['refund'] }))
+    for (const it of itemsOf(a.orderId)) must(await call(booking, 'oA', { action: 'refund', orderId: a.orderId, itemId: it._id }))
+    const m = msgs('T_REFUND')
+    assert.strictEqual(m.length, 1)
+    const price = itemsOf(a.orderId)[0].price
+    assert.strictEqual(m[0].data.amount1.value, `${(price / 100).toFixed(2)}元`)
+    assert.strictEqual(m[0].data.thing2.value, '你申请的退款已原路退回')
+    assert.strictEqual(m[0].data.character_string3.value, a.orderId)
+    // 沒允許的訂單不發
+    const b = await buy('oB', [court(4, 19)])
+    must(await call(booking, 'oB', { action: 'refund', orderId: b, itemId: itemsOf(b)[0]._id }))
+    assert.strictEqual(msgs('T_REFUND').length, 1)
+    // 發送失敗（例如客人在微信設定裡關了）不影響退款
+    const c = must(await checkout('oB', [court(5, 19)]))
+    await payAndNotify(c.orderId)
+    must(await call(booking, 'oB', { action: 'subscribe', orderId: c.orderId, kinds: ['refund'] }))
+    wechat.failMessages = true
+    must(await call(booking, 'oB', { action: 'refund', orderId: c.orderId, itemId: itemsOf(c.orderId)[0]._id }))
+    assert.strictEqual(doc('orders', c.orderId).status, 'refunded')
+  })
+})
+
+test('P5 球局變動：候補補上、被移出、球局取消都通知（客人允許了才發）', async () => {
+  await withTpl(async () => {
+    seedGamePeople()
+    const id = await publishGame('oO', { cap: 1 })
+    const a = await joinGame('oA', id, 'M')
+    const b = await joinGame('oB', id, 'F')
+    assert.deepStrictEqual(kindsOf(b), ['start', 'refund', 'game'])
+    for (const [o, x] of [['oA', a], ['oB', b]]) must(await call(booking, o, { action: 'subscribe', orderId: x.orderId, kinds: ['start', 'refund', 'game'] }))
+    // A 退出：B 補上，定時任務發「候补成功」
+    must(await call(booking, 'oA', { action: 'refund', orderId: a.orderId, itemId: gameItem(a.orderId)._id }))
+    assert.strictEqual(stateOf(id, 'uB'), 'j')
+    await runTimer()
+    await runTimer()
+    let g = msgs('T_GAME')
+    assert.strictEqual(g.length, 1)
+    assert.strictEqual(g[0].touser, 'oB')
+    assert.strictEqual(g[0].data.thing2.value, '候补成功，你已报名这场球局')
+    // 移出 B：發移出通知（這張訂單的球局變動已發過一條，不再發）
+    must(await call(admin, 'oO', { action: 'gameKick', id, itemId: gameItem(b.orderId)._id }))
+    assert.strictEqual(msgs('T_GAME').length, 1)
+    // 另一場：取消時通知已付款的人
+    const id2 = await publishGame('oO', { cells: gameCells([8], [19, 20]) })
+    const c = await joinGame('oC', id2, 'F')
+    must(await call(booking, 'oC', { action: 'subscribe', orderId: c.orderId, kinds: ['game', 'refund'] }))
+    must(await call(admin, 'oO', { action: 'gameCancel', id: id2 }))
+    g = msgs('T_GAME')
+    assert.strictEqual(g.length, 2)
+    assert.strictEqual(g[1].touser, 'oC')
+    assert.strictEqual(g[1].data.thing2.value, '球局已取消，报名费全额退回')
+    assert.strictEqual(msgs('T_REFUND').filter(m => m.touser === 'oC').length, 1)
+    // 付款當下就補上的不算候補成功
+    const id3 = await publishGame('oO', { cells: gameCells([9], [19, 20]) })
+    const d = await joinGame('oA', id3, 'M')
+    must(await call(booking, 'oA', { action: 'subscribe', orderId: d.orderId, kinds: ['game'] }))
+    await runTimer()
+    assert.strictEqual(msgs('T_GAME').length, 2)
+    // 被移出的通知（新一張訂單）
+    const id4 = await publishGame('oO', { cells: gameCells([10], [19, 20]) })
+    const e = await joinGame('oB', id4, 'F')
+    must(await call(booking, 'oB', { action: 'subscribe', orderId: e.orderId, kinds: ['game'] }))
+    must(await call(admin, 'oO', { action: 'gameKick', id: id4, itemId: gameItem(e.orderId)._id }))
+    assert.strictEqual(msgs('T_GAME').pop().data.thing2.value, '你已被移出球局，报名费全额退回')
+    checkInvariants()
+  })
+})
+
+test('P6 前端：付款成功回調裡直接詢問通知並回報；訂單詳情「开场提醒」補開', async () => {
+  const calls = []
+  const asked = []
+  const wx = {
+    requestSubscribeMessage: o => {
+      asked.push(o.tmplIds)
+      o.success({ T_START: 'accept', T_REFUND: 'reject' })
+    },
+    requestPayment: o => o.success(),
+    showToast() {}
+  }
+  const api = { call: async (svc, action, x) => (calls.push([action, x]), { kinds: x.kinds }), toast() {} }
+  const subMod = { module: { exports: {} }, wx, console, require: () => api }
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'miniprogram/utils/subscribe.js'), 'utf8'), subMod)
+  const ctx = { module: { exports: {} }, console, wx, getApp: () => ({}), require: n => (n.endsWith('/subscribe') ? subMod.module.exports : n.endsWith('/api') ? api : {}) }
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'miniprogram/utils/checkout.js'), 'utf8'), ctx)
+  const list = [{ kind: 'start', tmplId: 'T_START' }, { kind: 'refund', tmplId: 'T_REFUND' }]
+  assert.strictEqual(await ctx.module.exports.payOrder('FX1', {}, false, list), true)
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(asked)), [['T_START', 'T_REFUND']])
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(calls)), [['subscribe', { orderId: 'FX1', kinds: ['start'] }]])
+  // 沒有可詢問的：不彈框
+  assert.strictEqual(await ctx.module.exports.payOrder('FX2', {}, false, []), true)
+  assert.strictEqual(asked.length, 1)
+  const src = fs.readFileSync(path.join(ROOT, 'miniprogram/utils/checkout.js'), 'utf8')
+  assert(!src.includes('TPL_TIMEOUT_REFUND'))
+  const page = loadPage('miniprogram/pages/order/detail/index.js', { '/api': { call: async () => ({ order: { totalFee: 1, refundedFee: 0 }, items: [], subscribe: list }), toast() {} }, '/money': { formatFen: String }, '/subscribe': subMod.module.exports }, { wx })
+  page.onLoad({ id: 'FX3' })
+  await page.load()
+  assert.strictEqual(page.data.subText, '开场提醒')
+  page.openNotice()
+  await new Promise(r => setTimeout(r, 20))
+  assert.strictEqual(asked.length, 2)
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(calls.pop())), ['subscribe', { orderId: 'FX3', kinds: ['start'] }])
+})
+
+test('P7 訂閱消息欄位格式符合微信限制（thing 20 字、amount 元、character_string 只留字母數字）', async () => {
+  const sub = require('../cloudfunctions/_shared/subscribe')
+  assert.strictEqual(sub.format('thing1', { text: '一二三四五六七八九十一二三四五六七八九十多出来' }), '一二三四五六七八九十一二三四五六七八九十')
+  assert.strictEqual(sub.format('amount2', { fen: 13000 }), '130.00元')
+  assert.strictEqual(sub.format('character_string3', 'FX-12_ab 中'), 'FX-12_ab')
+  assert.strictEqual(sub.format('time4', { ts: SLOT19 }), '2026-11-11 19:00')
+  assert.strictEqual(sub.format('phrase5', { text: '候补成功了吗' }), '候补成功了')
+})
+
 ;(async () => {
   let failed = 0
   for (const t of tests) {

@@ -99,7 +99,7 @@ Page({
   continuePay() {
     api
       .call('booking', 'repay', { orderId: this.orderId })
-      .then(res => checkout.payOrder(res.orderId, res.payment, res.mock))
+      .then(res => checkout.payOrder(res.orderId, res.payment, res.mock, res.subscribe))
       .then(paid => {
         if (paid) wx.redirectTo({ url: `/pages/order/result/index?id=${this.orderId}` })
       })

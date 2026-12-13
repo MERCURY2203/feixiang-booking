@@ -3,6 +3,7 @@
 const u = require('./util')
 const ord = require('./orders')
 const games = require('./games')
+const sub = require('./subscribe')
 
 const OUT_REASON = { kicked: '被移出球局', cancelled: '球局已取消', nofill: '候补未补上' }
 
@@ -49,12 +50,20 @@ async function cancelGame(cloud, db, gameId, { by, operatorId, reason }) {
     await t.collection('games').doc(gameId).update({ data })
     return { g: { ...g, ...data } }
   })
+  if (!r.already) await noticeCancelled(cloud, db, r.g).catch(e => console.error('cancel notice', gameId, e))
   // 取消已經成立；標記和退款中途出錯也不影響，定時任務會接著做
   await finishCancelRefunds(cloud, db, gameId).catch(e => console.error('cancel refunds', gameId, e))
   if (!r.already) {
     await ord.notify(db, 'game', `【球局已取消】${r.g.title}\n${u.cnDate(r.g.date)} ${cellsText(r.g)}${reason ? `\n原因：${reason}` : ''}`)
   }
   return r.g
+}
+
+// 球局取消：通知所有已付款的人（客人允許了才發，澄清 P5）
+async function noticeCancelled(cloud, db, g) {
+  if (!sub.tmplId('game')) return
+  const res = await db.collection('order_items').where({ gameId: g._id, kind: 'game', status: db.command.in(PAID) }).limit(1000).get()
+  for (const it of res.data) await sub.gameChange(cloud, db, it.orderId, g.title, '球局已取消，报名费全额退回', g.startAt)
 }
 
 // 已取消球局的退款：標記 → 退款 → 全部已付款的卡片都退完（沒有 status active 的）才清掉 refundPending
@@ -94,7 +103,27 @@ async function kick(cloud, db, game, itemId, operator) {
   if (it.refunding) return u.fail('正在退款中，请稍后')
   if (!it.gameOut) await db.collection('order_items').doc(itemId).update({ data: { gameOut: 'kicked' } })
   const r = await refundGameItem(cloud, db, { ...it, gameOut: 'kicked' }, 'admin', operator._id)
+  await sub.gameChange(cloud, db, it.orderId, game.title, '你已被移出球局，报名费全额退回', game.startAt).catch(e => console.error('kick notice', e))
   return u.ok({ amount: r ? r.amount : 0, processing: r ? r.processing : true })
+}
+
+async function noticePromoted(cloud, db, now) {
+  const _ = db.command
+  const res = await db.collection('games').where({ status: 'open', startAt: _.gt(now) }).limit(100).get()
+  for (const g of res.data) {
+    if (!(g.roster || []).some(p => p.state === 'j' && p.promotedAt && !p.promoNotified)) continue
+    // 事務裡先標記已通知，標記成功的才發（不會重複發）
+    const due = await ord.tx(db, async t => {
+      const cur = await ord.tget(t, 'games', g._id)
+      if (!cur) return []
+      const list = (cur.roster || []).filter(p => p.state === 'j' && p.promotedAt && !p.promoNotified)
+      if (!list.length) return []
+      const ids = new Set(list.map(p => p.itemId))
+      await t.collection('games').doc(g._id).update({ data: { roster: cur.roster.map(p => (ids.has(p.itemId) ? { ...p, promoNotified: true } : p)) } })
+      return list
+    })
+    for (const p of due) await sub.gameChange(cloud, db, p.orderId, g.title, '候补成功，你已报名这场球局', g.startAt)
+  }
 }
 
 // 定時任務：人數不足自動取消、開局時候補記 nofill、退款重試、結束後標「已使用」
@@ -129,6 +158,8 @@ async function tick(cloud, db, now, timeLeft) {
       console.error('nofill', g._id, e)
     }
   }
+  // 2b. 候補補上的人：發「候補成功」通知（補位發生在各處事務裡，這裡統一補發，澄清 P5）
+  if (sub.tmplId('game') && timeLeft()) await noticePromoted(cloud, db, now).catch(e => console.error('promo notice', e))
   // 3. 退款重試
   if (timeLeft()) await refundOutItems(cloud, db, {}, 30).catch(e => console.error('game refunds', e))
   // 4. 結束了的已報名卡片標「已使用」：逐張在事務裡讀最新的卡片和球局，

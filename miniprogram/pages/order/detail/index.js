@@ -2,9 +2,10 @@
 // 每格場地、每種商品一張卡片；右下角「退款」；點商品卡片看券碼
 const api = require('../../../utils/api')
 const { formatFen } = require('../../../utils/money')
+const subscribe = require('../../../utils/subscribe')
 
 Page({
-  data: { order: null, items: [], hasCourt: false, coupon: null, refundSheet: null },
+  data: { order: null, items: [], hasCourt: false, coupon: null, refundSheet: null, subs: [], subText: '' },
 
   onLoad(options) {
     this.orderId = options.id
@@ -21,10 +22,22 @@ Page({
         this.setData({
           order: { ...res.order, totalText: formatFen(res.order.totalFee), refundedText: formatFen(res.order.refundedFee) },
           items: res.items.map(i => ({ ...i, priceText: formatFen(i.price) })),
-          hasCourt: res.hasCourt
+          hasCourt: res.hasCourt,
+          subs: res.subscribe || [],
+          subText: (res.subscribe || []).some(x => x.kind === 'start') ? '开场提醒' : '退款通知'
         })
       })
       .catch(err => api.toast(err.message))
+  },
+
+  // 補開通知（澄清 P8）：點擊裡直接彈出微信詢問框
+  openNotice() {
+    const list = this.data.subs
+    if (!list.length) return
+    subscribe.ask(this.orderId, list).then(kinds => {
+      if (kinds.length) wx.showToast({ title: kinds.includes('start') ? '已开启，开场前 1 小时提醒你' : '已开启', icon: 'none' })
+      this.load()
+    })
   },
 
   // 只刷新卡片，不跳回頂部（G1）

@@ -7,6 +7,7 @@
 // 6. 每天凌晨 3 點：最後一次訂場超過 1 年的客人，自動刪除手機號、頭像、暱稱（訂單和核銷記錄裡的手機號一併刪除）
 // 7. 同一時間（凌晨 3 點）：日誌保留 1 年；訂單自交易完成起滿 3 年後匿名化
 // 8. 球局：人數不足自動取消、候補未補上退款、系統退款重試、結束後標「已使用」（澄清 N 節）
+// 9. 客人開場提醒：開始前 1 小時（澄清 P6）
 // 每項任務分批處理，整次執行最多約 50 秒，做不完的下一分鐘繼續
 const cloud = require('wx-server-sdk')
 cloud.init({ env: cloud.DYNAMIC_CURRENT_ENV })
@@ -17,6 +18,7 @@ const pay = require('./lib/pay')
 const ord = require('./lib/orders')
 const cal = require('./lib/calendar')
 const gops = require('./lib/gameops')
+const sub = require('./lib/subscribe')
 
 const BUDGET_MS = 50 * 1000
 let deadline = 0
@@ -242,7 +244,8 @@ exports.main = async () => {
     ['confirmRefunds', () => confirmRefunds(now)],
     ['finishCourts', () => finishCourts(now)],
     ['expireProducts', () => expireProducts(now)],
-    ['games', () => gops.tick(cloud, db, now, timeLeft)]
+    ['games', () => gops.tick(cloud, db, now, timeLeft)],
+    ['startReminders', () => sub.remindStarts(cloud, db, now, timeLeft, ord.getItems)]
   ]
   const d = new Date(now + 8 * u.HOUR)
   if (d.getUTCHours() === 3 && d.getUTCMinutes() < 10) {

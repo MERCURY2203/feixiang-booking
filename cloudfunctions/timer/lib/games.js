@@ -45,6 +45,7 @@ function promote(game, now) {
     const c = seats({ ...game, roster }, now)
     if (fits(game, p.gender, c)) {
       p.state = 'j'
+      p.promotedAt = now // 定時任務據此發「候補成功」通知（澄清 P5）
       promoted.push(p.userId)
     }
   }

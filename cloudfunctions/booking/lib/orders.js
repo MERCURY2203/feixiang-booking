@@ -13,6 +13,7 @@ const https = require('https')
 const u = require('./util')
 const pay = require('./pay')
 const games = require('./games')
+const sub = require('./subscribe')
 
 const FINAL = ['cancelled', 'closed', 'timeout_refunded']
 const MAX_REFUNDS = 50
@@ -84,6 +85,26 @@ function postJson(url, body) {
   })
 }
 
+// 新訂單通知的內容：場地按「日期 + 場號」把連續時段合併成一段，每段一行，方便前台朗讀（澄清 P3）
+function orderLines(items) {
+  const lines = []
+  const courts = items.filter(i => i.kind === 'court').sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.court - b.court || a.hour - b.hour))
+  let cur = null
+  for (const i of courts) {
+    if (cur && cur.date === i.date && cur.court === i.court && cur.end === i.hour) cur.end = i.hour + 1
+    else {
+      cur = { date: i.date, court: i.court, start: i.hour, end: i.hour + 1 }
+      lines.push(cur)
+    }
+  }
+  const out = lines.map(l => `${u.cnDate(l.date)} ${u.pad(l.start)}:00–${u.pad(l.end)}:00 ${l.court}号场`)
+  for (const i of items) {
+    if (i.kind === 'game') out.push(`球局：${i.name}（${i.gender === 'F' ? '女' : '男'}）`)
+    else if (i.kind === 'product') out.push(`${i.name} ×${i.qty}`)
+  }
+  return out
+}
+
 async function notify(db, type, text, orderId) {
   try {
     await db.collection('notices').add({ data: { type, text, orderId: orderId || '', at: Date.now() } })
@@ -91,23 +112,6 @@ async function notify(db, type, text, orderId) {
     if (hook) await postJson(hook, { msgtype: 'text', text: { content: text } })
   } catch (e) {
     console.error('notify', e)
-  }
-}
-
-// 客人「超時已退款」訂閱消息（模板字段名以小程序後台模板為準，見部署說明）
-async function sendTimeoutRefundMsg(cloud, order) {
-  const tpl = process.env.TPL_TIMEOUT_REFUND
-  if (!tpl || !order.openid) return
-  const [kText = 'thing1', kAmount = 'amount2'] = (process.env.TPL_TIMEOUT_REFUND_FIELDS || '').split(',').filter(Boolean)
-  try {
-    await cloud.openapi.subscribeMessage.send({
-      touser: order.openid,
-      templateId: tpl,
-      page: `pages/order/detail/index?id=${order._id}`,
-      data: { [kText]: { value: '订单已超时，款项已退回' }, [kAmount]: { value: u.formatFen(order.totalFee) } }
-    })
-  } catch (e) {
-    console.error('subscribeMessage', e)
   }
 }
 
@@ -271,7 +275,9 @@ async function markPaid(cloud, db, orderId, payTime) {
           continue
         }
         const roster = g.roster.map(x => (x.itemId === it._id ? { ...x, state: x.state === 'pj' ? 'j' : 'w', expiresAt: 0 } : x))
-        gameWrites.push({ id: g._id, roster: games.promote({ ...g, roster }, Date.now()).roster })
+        // 付款當下就補上的不算「候補成功」，不另發球局變動通知
+        const after = games.promote({ ...g, roster }, Date.now()).roster.map(x => (x.itemId === it._id && x.promotedAt ? { ...x, promoNotified: true } : x))
+        gameWrites.push({ id: g._id, roster: after })
       }
       if (allOwned) {
         for (const w of gameWrites) await t.collection('games').doc(w.id).update({ data: { roster: w.roster } })
@@ -303,9 +309,7 @@ async function markPaid(cloud, db, orderId, payTime) {
   if (r.action === 'paid') {
     const order = r.order
     await db.collection('users').doc(order.userId).update({ data: { lastBookedAt: payTime } }).catch(() => {})
-    const summary = r.items
-      .map(i => (i.kind === 'court' ? `${u.cnDate(i.date)} ${u.hourRange(i.hour)} ${i.court}号场` : i.kind === 'game' ? `球局：${i.name}（${i.gender === 'F' ? '女' : '男'}）` : `${i.name} ×${i.qty}`))
-      .join('；')
+    const summary = orderLines(r.items).join('\n')
     await notify(db, 'order', `【新订单】${u.formatFen(order.totalFee)}\n${summary}\n客人：${u.maskPhone(order.phone)}\n订单号：${order._id}`, order._id)
     return order
   }
@@ -606,11 +610,13 @@ async function processRefund(cloud, db, outRefundNo) {
     try {
       if (r.kind === 'timeout') {
         await notify(db, 'refund', `【超时付款自动退款】${u.formatFen(r.amount)}\n订单号：${order._id}`, order._id)
-        await sendTimeoutRefundMsg(cloud, order)
       } else {
         const who = r.by === 'customer' ? '客人自行退款' : r.by === 'system' ? '系统自动退款' : '管理端退款'
         await notify(db, 'refund', `【${who}】${u.formatFen(r.amount)}${r.reason ? `（${r.reason}）` : ''}\n客人：${u.maskPhone(order.phone)}\n订单号：${order._id}`, order._id)
       }
+      // 客人的退款通知（允許了才發，每張訂單只發第一次，澄清 P7）
+      const why = r.kind === 'timeout' ? '支付超时，款项已退回' : r.reason || (r.by === 'customer' ? '你申请的退款已原路退回' : '款项已原路退回')
+      await sub.refund(cloud, db, order, r.amount, why)
     } catch (e) {
       console.error('refund notify', outRefundNo, e) // 退款和記帳都已完成，通知失敗不影響結果
     }
@@ -627,7 +633,7 @@ async function refundItems(cloud, db, { order, parts, operatorId, by, reason, as
 }
 
 module.exports = {
-  FINAL, MAX_REFUNDS, isNotFound, tget, dget, tx, rollbackWith, notify, getItems, txItems, ensureItemIds,
+  FINAL, MAX_REFUNDS, isNotFound, tget, dget, tx, rollbackWith, notify, orderLines, getItems, txItems, ensureItemIds,
   itemRefundable, productAvailable, courtFullyRefunded, productExpired, computeStatus, refreshStatus,
   planRelease, applyRelease, closePending, markPaid, verifyPaid, confirmIfPaid, settle, cancelPending,
   reserveRefund, finalizeRefund, abortRefund, markUnknown, confirmRefund, processRefund, refundItems

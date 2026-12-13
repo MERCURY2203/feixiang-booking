@@ -1,21 +1,17 @@
 // 結算流程（規格書「下單、待支付與支付結果」）：
-// 退款規則彈窗 → 授權手機號 → 訂單通知授權 → 建立訂單 → 微信付款 → 結果頁／待支付頁
+// 退款規則彈窗 → 授權手機號 → 建立訂單 → 微信付款 →（付款成功）詢問通知 → 結果頁／待支付頁
 const api = require('./api')
 const cart = require('./cart')
 const privacy = require('./privacy')
-const { TPL_TIMEOUT_REFUND } = require('../config')
+const subscribe = require('./subscribe')
 
 function modal(opts) {
   return new Promise(resolve => wx.showModal({ ...opts, success: res => resolve(res), fail: () => resolve({}) }))
 }
 
-function requestSubscribe() {
-  if (!TPL_TIMEOUT_REFUND) return Promise.resolve()
-  return new Promise(resolve => wx.requestSubscribeMessage({ tmplIds: [TPL_TIMEOUT_REFUND], complete: resolve }))
-}
-
-// 調起微信付款；模擬支付時用彈窗代替
-function payOrder(orderId, payment, mock) {
+// 調起微信付款；模擬支付時用彈窗代替。
+// 付款成功時，在付款回調裡直接詢問通知（開場提醒、退款、球局變動，澄清 P7），問完才繼續
+function payOrder(orderId, payment, mock, subs) {
   if (mock) {
     return modal({ title: '模拟支付', content: '商户号尚未配置，这是测试用的模拟支付。', confirmText: '确认支付', cancelText: '暂不支付' }).then(res => {
       if (!res.confirm) return false
@@ -25,7 +21,9 @@ function payOrder(orderId, payment, mock) {
   return new Promise(resolve => {
     wx.requestPayment({
       ...payment,
-      success: () => resolve(true),
+      success: () => {
+        subscribe.ask(orderId, subs).then(() => resolve(true))
+      },
       fail: () => resolve(false)
     })
   })
@@ -51,7 +49,6 @@ async function start(page, items, { fromCart, expectTotal, action = 'checkout', 
       confirmText: '我知道了'
     })
   }
-  await requestSubscribe()
 
   const app = getApp()
   await app.userReady
@@ -86,7 +83,7 @@ async function start(page, items, { fromCart, expectTotal, action = 'checkout', 
   wx.hideLoading()
   // 付款成功後才從購物車移除（結果頁確認付款成功時處理）
   if (fromCart) wx.setStorageSync('lastCheckout', { orderId: res.orderId, items })
-  const paid = await payOrder(res.orderId, res.payment, res.mock)
+  const paid = await payOrder(res.orderId, res.payment, res.mock, res.subscribe)
   afterPay(res.orderId, paid)
   return { ok: true }
 }

@@ -19,3 +19,7 @@
 .qty { width: 100rpx; font-size: 40rpx; font-weight: 600; }
 .sheet-actions { display: flex; gap: 20rpx; margin-top: 32rpx; }
 .sheet-actions .btn { flex: 1; }
+
+/* 補開通知（澄清 P8） */
+.notice-row { display: flex; justify-content: space-between; align-items: center; gap: 16rpx; margin-top: 16rpx; padding-top: 16rpx; border-top: 1rpx solid var(--border); }
+.notice-btn { flex-shrink: 0; padding: 8rpx 24rpx; border-radius: 28rpx; border: 1rpx solid var(--primary); color: var(--primary); font-size: 26rpx; }

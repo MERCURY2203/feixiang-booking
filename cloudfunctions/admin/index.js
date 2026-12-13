@@ -131,7 +131,13 @@ async function verifyConfirm(user, itemId, qty, reqId) {
     throw e
   }
   // 扣券和記錄已完成；訂單狀態是推算出來的，這裡失敗不影響結果（打開訂單時會重新計算）
-  if (!result.repeat) await ord.refreshStatus(db, result.log.orderId).catch(e => console.error('verify refreshStatus', e))
+  if (!result.repeat) {
+    await ord.refreshStatus(db, result.log.orderId).catch(e => console.error('verify refreshStatus', e))
+    // 群通知：核銷（澄清 P4）；重試同一編號時不重複發
+    const l = result.log
+    const codeItem = await ord.dget(db, 'order_items', l.itemId)
+    await ord.notify(db, 'verify', `【核销】${l.name} ×${l.qty}\n券码：${(codeItem && codeItem.code) || ''} · 核销人：${l.operatorName}\n客人：${u.maskPhone(l.phone)}`, l.orderId)
+  }
   return u.ok({ left: result.log.left, qty: result.log.qty, repeat: !!result.repeat })
 }
 
