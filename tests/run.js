@@ -2369,8 +2369,8 @@ test('O4c 結束後只把「已報名」標成已使用：候補（開局標記�
 
 const TPL_ENV = {
   TPL_START: 'T_START', TPL_START_FIELDS: 'thing1,time2,thing3,thing4',
-  TPL_REFUND: 'T_REFUND', TPL_REFUND_FIELDS: 'amount1,thing2,character_string3,time4',
-  TPL_GAME: 'T_GAME', TPL_GAME_FIELDS: 'thing1,thing2,time3,thing4'
+  TPL_REFUND: 'T_REFUND', TPL_REFUND_FIELDS: 'amount1,phrase2,character_string3,time4',
+  TPL_GAME: 'T_GAME', TPL_GAME_FIELDS: 'thing1,phrase2,time3,thing4'
 }
 async function withTpl(fn) {
   Object.assign(process.env, TPL_ENV)
@@ -2472,7 +2472,7 @@ test('P4 退款通知：每張訂單第一次退款成功時發一條（金額�
     assert.strictEqual(m.length, 1)
     const price = itemsOf(a.orderId)[0].price
     assert.strictEqual(m[0].data.amount1.value, `${(price / 100).toFixed(2)}元`)
-    assert.strictEqual(m[0].data.thing2.value, '你申请的退款已原路退回')
+    assert.strictEqual(m[0].data.phrase2.value, '退款成功')
     assert.strictEqual(m[0].data.character_string3.value, a.orderId)
     // 沒允許的訂單不發
     const b = await buy('oB', [court(4, 19)])
@@ -2504,7 +2504,8 @@ test('P5 球局變動：候補補上、被移出、球局取消都通知（客�
     let g = msgs('T_GAME')
     assert.strictEqual(g.length, 1)
     assert.strictEqual(g[0].touser, 'oB')
-    assert.strictEqual(g[0].data.thing2.value, '候补成功，你已报名这场球局')
+    assert.strictEqual(g[0].data.phrase2.value, '候补成功')
+    assert.strictEqual(g[0].data.thing4.value, '你已报名这场球局，请准时到场哦~')
     // 移出 B：發移出通知（這張訂單的球局變動已發過一條，不再發）
     must(await call(admin, 'oO', { action: 'gameKick', id, itemId: gameItem(b.orderId)._id }))
     assert.strictEqual(msgs('T_GAME').length, 1)
@@ -2516,7 +2517,8 @@ test('P5 球局變動：候補補上、被移出、球局取消都通知（客�
     g = msgs('T_GAME')
     assert.strictEqual(g.length, 2)
     assert.strictEqual(g[1].touser, 'oC')
-    assert.strictEqual(g[1].data.thing2.value, '球局已取消，报名费全额退回')
+    assert.strictEqual(g[1].data.phrase2.value, '已取消')
+    assert.strictEqual(g[1].data.thing4.value, '球局已取消，报名费全额原路退回')
     assert.strictEqual(msgs('T_REFUND').filter(m => m.touser === 'oC').length, 1)
     // 付款當下就補上的不算候補成功
     const id3 = await publishGame('oO', { cells: gameCells([9], [19, 20]) })
@@ -2529,7 +2531,7 @@ test('P5 球局變動：候補補上、被移出、球局取消都通知（客�
     const e = await joinGame('oB', id4, 'F')
     must(await call(booking, 'oB', { action: 'subscribe', orderId: e.orderId, kinds: ['game'] }))
     must(await call(admin, 'oO', { action: 'gameKick', id: id4, itemId: gameItem(e.orderId)._id }))
-    assert.strictEqual(msgs('T_GAME').pop().data.thing2.value, '你已被移出球局，报名费全额退回')
+    assert.strictEqual(msgs('T_GAME').pop().data.phrase2.value, '已移出')
     checkInvariants()
   })
 })
@@ -2576,6 +2578,8 @@ test('P7 訂閱消息欄位格式符合微信限制（thing 20 字、amount 元�
   assert.strictEqual(sub.format('character_string3', 'FX-12_ab 中'), 'FX-12_ab')
   assert.strictEqual(sub.format('time4', { ts: SLOT19 }), '2026-11-11 19:00')
   assert.strictEqual(sub.format('phrase5', { text: '候补成功了吗' }), '候补成功了')
+  assert.strictEqual(sub.format('phrase2', { text: '你申请的退款已原路退回', short: '退款成功' }), '退款成功')
+  assert.strictEqual(sub.format('thing2', { text: '退款成功，已原路退回', short: '退款成功' }), '退款成功，已原路退回')
 })
 
 test('P10 退款群消息寫明退了什麼：場地（合併連續時段）、商品張數、球局、退款失敗', async () => {

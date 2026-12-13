@@ -63,7 +63,7 @@ async function cancelGame(cloud, db, gameId, { by, operatorId, reason }) {
 async function noticeCancelled(cloud, db, g) {
   if (!sub.tmplId('game')) return
   const res = await db.collection('order_items').where({ gameId: g._id, kind: 'game', status: db.command.in(PAID) }).limit(1000).get()
-  for (const it of res.data) await sub.gameChange(cloud, db, it.orderId, g.title, '球局已取消，报名费全额退回', g.startAt)
+  for (const it of res.data) await sub.gameChange(cloud, db, it.orderId, g.title, 'cancelled', g.startAt)
 }
 
 // 已取消球局的退款：標記 → 退款 → 全部已付款的卡片都退完（沒有 status active 的）才清掉 refundPending
@@ -103,7 +103,7 @@ async function kick(cloud, db, game, itemId, operator) {
   if (it.refunding) return u.fail('正在退款中，请稍后')
   if (!it.gameOut) await db.collection('order_items').doc(itemId).update({ data: { gameOut: 'kicked' } })
   const r = await refundGameItem(cloud, db, { ...it, gameOut: 'kicked' }, 'admin', operator._id)
-  await sub.gameChange(cloud, db, it.orderId, game.title, '你已被移出球局，报名费全额退回', game.startAt).catch(e => console.error('kick notice', e))
+  await sub.gameChange(cloud, db, it.orderId, game.title, 'kicked', game.startAt).catch(e => console.error('kick notice', e))
   return u.ok({ amount: r ? r.amount : 0, processing: r ? r.processing : true })
 }
 
@@ -122,7 +122,7 @@ async function noticePromoted(cloud, db, now) {
       await t.collection('games').doc(g._id).update({ data: { roster: cur.roster.map(p => (ids.has(p.itemId) ? { ...p, promoNotified: true } : p)) } })
       return list
     })
-    for (const p of due) await sub.gameChange(cloud, db, p.orderId, g.title, '候补成功，你已报名这场球局', g.startAt)
+    for (const p of due) await sub.gameChange(cloud, db, p.orderId, g.title, 'promoted', g.startAt)
   }
 }
 

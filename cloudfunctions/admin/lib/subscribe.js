@@ -70,7 +70,7 @@ function asText(v) {
   if (v && typeof v === 'object') {
     if ('ts' in v) return bjTime(v.ts)
     if ('fen' in v) return u.formatFen(v.fen)
-    return String(v.text || '')
+    return String(v.text || v.short || '')
   }
   return String(v == null ? '' : v)
 }
@@ -85,7 +85,8 @@ function format(key, v) {
   if (type === 'amount' && v && 'fen' in v) return `${(v.fen / 100).toFixed(2)}元`
   const s = asText(v)
   if (type === 'character_string') return s.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 32)
-  if (type === 'phrase') return cut(s, 5)
+  // phrase（狀態類，最多 5 個字）：有短詞就用短詞（澄清 P11）
+  if (type === 'phrase') return cut(v && v.short ? v.short : s, 5)
   if (type === 'name') return cut(s, 10)
   if (type === 'number') return s.replace(/[^\d.]/g, '').slice(0, 32)
   return cut(s, 20)
@@ -131,15 +132,24 @@ async function loadOrder(db, orderId) {
 async function refund(cloud, db, order, amount, reason) {
   if (!tmplId('refund') || !order) return false
   if (!(await claim(db, order._id, 'refund'))) return false
-  return send(cloud, order, 'refund', [{ fen: amount }, { text: reason || '退款已原路退回' }, order._id, { ts: Date.now() }])
+  // 第二欄是「退款狀態」：只能寫短詞時寫「退款成功」，能寫長句時寫原因（澄清 P11）
+  return send(cloud, order, 'refund', [{ fen: amount }, { text: reason || '退款成功，已原路退回', short: '退款成功' }, order._id, { ts: Date.now() }])
 }
 
-// 球局變動：候補補上、球局取消、被移出
+// 球局變動：候補補上、球局取消、被移出。模板「组局状态提醒」：组局标题、组局状态、开始时间、温馨提示（澄清 P11）
+const GAME_CHANGE = {
+  promoted: { status: '候补成功', tip: '你已报名这场球局，请准时到场哦~' },
+  cancelled: { status: '已取消', tip: '球局已取消，报名费全额原路退回' },
+  kicked: { status: '已移出', tip: '你已被移出球局，报名费全额原路退回' }
+}
+
 async function gameChange(cloud, db, orderId, title, change, startAt) {
   if (!tmplId('game')) return false
+  const c = GAME_CHANGE[change]
+  if (!c) return false
   const order = await loadOrder(db, orderId)
   if (!order || !(await claim(db, orderId, 'game'))) return false
-  return send(cloud, order, 'game', [{ text: title }, { text: change }, { ts: startAt }, { text: '详情请在小程序“我的订单”查看' }])
+  return send(cloud, order, 'game', [{ text: title }, { text: c.status, short: c.status }, { ts: startAt }, { text: c.tip }])
 }
 
 function startTitle(items, first) {
@@ -186,4 +196,4 @@ async function remindStarts(cloud, db, now, timeLeft, getItems) {
   }
 }
 
-module.exports = { KINDS, SUB, SENT, REMIND_BEFORE, tmplId, kindsFor, firstStartAt, itemStart, nextStart, format, refund, gameChange, remindStarts }
+module.exports = { GAME_CHANGE, KINDS, SUB, SENT, REMIND_BEFORE, tmplId, kindsFor, firstStartAt, itemStart, nextStart, format, refund, gameChange, remindStarts }
